@@ -208,8 +208,17 @@ def terminal_proof_requirements(w3, storage_contract, snapshot, entries, context
             raise ValueError('Invalid local escrow credential')
         pc = Web3.keccak(secrets[0]+secrets[1]); rec = call(escrow.functions.escrows(pc))
         cutoff = int(rec[2])
-        if not rec[5] or int(rec[0]) <= int(rec[7]) or cutoff > timestamp:
+        if int(rec[0]) <= int(rec[7]) or cutoff > timestamp:
             continue
+        defaulted = not bool(rec[5])
+        if defaulted:
+            if not int(rec[6]) or timestamp <= int(rec[6]):
+                continue
+            if not any(row.get('type') == 'function' and row.get('name') == 'supportsBondDefaultSettlement'
+                       for row in escrow.abi):
+                continue
+            if call(escrow.functions.supportsBondDefaultSettlement()) is not True:
+                continue
         rc = Web3.keccak(secrets[2]+secrets[3])
         if bytes(rec[4]) != bytes(Web3.keccak(pc+rc+secrets[4])):
             raise ValueError('Local escrow registration link mismatch')
@@ -218,6 +227,8 @@ def terminal_proof_requirements(w3, storage_contract, snapshot, entries, context
             continue
         record = call(registration.functions.fileRecords(ch))
         if record[2].lower() != vk.lower() or int(record[5]) < cutoff:
+            continue
+        if defaulted and (not int(record[6]) or int(record[6]) > int(rec[10])):
             continue
         root, piece = bytes(record[0]), bytes(record[1])
         if historical_qualifies(root, piece, cutoff):
