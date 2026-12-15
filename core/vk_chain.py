@@ -1096,8 +1096,21 @@ def _sp_get_partition_challenge_deterministic(w3: Web3, account, contract, req: 
     challenge_count = int(req.get("challengeCount") or contract.functions.partitionCircuitChallenges().call())
     round_id        = int(req.get("round") or contract.functions.currentRound().call())
 
-    # Register/update refreshes the challengeAnchor for deterministic seed derivation.
+    # Admission uses chain time, never an old journal round or host clock.
+    if round_id != int(contract.functions.currentRound().call()):
+        _sp_fail("recurring proof round is not current; retry with chain clock")
+
+    # Registration binds content; the shared round anchor separately admits work.
     pKey, _, _    = _sp_register_partition(w3, account, contract, partition, challenge_count, context)
+    anchor = contract.functions.roundChallengeAnchor(round_id).call()
+    if bytes(anchor) == b"\0" * 32:
+        _sp_send_tx(w3, account, contract.functions.ensureRoundChallengeAnchor(round_id), context=context)
+        anchor = contract.functions.roundChallengeAnchor(round_id).call()
+    if bytes(anchor) == b"\0" * 32:
+        _sp_fail("round challenge unavailable; retry after a block")
+    if round_id != int(contract.functions.currentRound().call()):
+        _sp_fail("recurring proof round changed; retry with chain clock")
+
     from escrow_evidence import archive_current_manifest
     archive_current_manifest(w3, contract, pKey, context)
     det_seed      = contract.functions.computePartitionDetSeed(pKey, round_id).call()
