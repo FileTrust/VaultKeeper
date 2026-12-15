@@ -746,8 +746,8 @@ func parsePartitionProofHealthSnapshot(resp ChainProofCommandResponse, partition
 // ── Deterministic challenge functions (new) ───────────────────────────────────
 
 // getPartitionChallengeDeterministic fetches the deterministic challenge inputs
-// via a pure view call (no on-chain tx). The contract derives the seed from the
-// challenge anchor recorded at registration time.
+// after the adapter establishes a nonzero shared anchor in the requested round.
+// The returned context must never silently relabel the scheduled proof job.
 func getPartitionChallengeDeterministic(chainCmd string, partition PartitionMeta, round uint64) (PartitionChallenge, []string, error) {
 	resp, err := runChainProofCommand(chainCmd, ChainProofCommandRequest{
 		Action:    "get_partition_challenge_deterministic",
@@ -757,8 +757,8 @@ func getPartitionChallengeDeterministic(chainCmd string, partition PartitionMeta
 	if err != nil {
 		return PartitionChallenge{}, nil, err
 	}
-	if resp.Round != 0 {
-		round = resp.Round
+	if resp.Round != round {
+		return PartitionChallenge{}, nil, fmt.Errorf("deterministic challenge round mismatch: requested %d, received %d", round, resp.Round)
 	}
 	if resp.ChallengeSeed == "" {
 		return PartitionChallenge{}, nil, fmt.Errorf("chain did not return deterministic challenge seed")
