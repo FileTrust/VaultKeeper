@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"encoding/binary"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum/accounts"
@@ -34,8 +36,8 @@ import (
 //
 // Privacy: the DO's extendEscrow call names only paymentCommitment. The VK
 // authenticates by opening extensionCommitment — a fresh keccak256 preimage it
-// generated for the signed quote. No VK address and no registrationCommitment
-// ever appear in a DO transaction, so the pair stays hidden as before.
+// generated for the signed quote. The opening carries the payment commitment,
+// so its public transaction sender must also be separate from the registered VK.
 
 const renewalQuoteDomain = "FileTrust VK Renewal Quote v1"
 
@@ -160,8 +162,7 @@ func findCredentialsByPaymentCommitment(storage, paymentCommitment string) (Paym
 
 // ─── Chain writes ─────────────────────────────────────────────────────────────
 
-// sendVKTransaction builds, signs and submits a VK transaction, sharing the
-// registration mutex so concurrent senders cannot collide on nonces.
+// Both signers use the registration mutex and their own account locks.
 func sendVKTransaction(
 	cfg ServerConfig, label, contractName, functionName, contractAddr string,
 	calldata []byte, details map[string]any,
@@ -178,7 +179,14 @@ func sendVKTransaction(
 		return "", fmt.Errorf("%s: parse privkey: %w", label, err)
 	}
 	fromAddr := common.HexToAddress(cfg.VKAddress)
+	if fromAddr != ethcrypto.PubkeyToAddress(privKey.PublicKey) || cfg.ChainID <= 0 {
+		return "", fmt.Errorf("%s: wrong signing account or chain", label)
+	}
 	toAddr := common.HexToAddress(contractAddr)
+	logAddress := fromAddr.Hex()
+	if functionName == "confirmExtension" {
+		logAddress = "" // Do not join the fee account and the VK in diagnostics.
+	}
 
 	fileRegMu.Lock()
 	defer fileRegMu.Unlock()
@@ -191,7 +199,7 @@ func sendVKTransaction(
 	// estimateGas is also the precondition check: a call that would revert never
 	// reaches the mempool.
 	gasLimit, gasErr := rpcEstimateGas(cfg.RPCURL, fromAddr.Hex(), toAddr.Hex(), calldata, nil)
-	logEthCall("vk:eth.estimateGas", cfg.RPCURL, cfg.ChainID, "eth", "estimateGas", toAddr.Hex(), fromAddr.Hex(), statusFromErr(gasErr), map[string]any{
+	logEthCall("vk:eth.estimateGas", cfg.RPCURL, cfg.ChainID, "eth", "estimateGas", toAddr.Hex(), logAddress, statusFromErr(gasErr), map[string]any{
 		"gas_estimate":    gasLimit,
 		"target_function": functionName,
 	})
@@ -201,12 +209,16 @@ func sendVKTransaction(
 	gasLimit = gasLimit * 12 / 10
 
 	nonce, nonceErr := rpcAccountTransactionCount(cfg, fromAddr.Hex())
-	logEthCall("vk:eth.getTransactionCount", cfg.RPCURL, cfg.ChainID, "eth", "getTransactionCount", "", fromAddr.Hex(), statusFromErr(nonceErr), map[string]any{
+	logEthCall("vk:eth.getTransactionCount", cfg.RPCURL, cfg.ChainID, "eth", "getTransactionCount", "", logAddress, statusFromErr(nonceErr), map[string]any{
 		"nonce":           nonce,
 		"target_function": functionName,
 	})
 	if nonceErr != nil {
 		return "", fmt.Errorf("%s: get nonce: %w", label, nonceErr)
+	}
+	confirmed, err := rpcGetConfirmedTransactionCountCtx(context.Background(), cfg.RPCURL, fromAddr.Hex())
+	if err != nil || confirmed != nonce {
+		return "", fmt.Errorf("%s: unresolved sender nonce", label)
 	}
 
 	gasPrice := big.NewInt(cfg.FixedGasPriceWei)
@@ -223,15 +235,27 @@ func sendVKTransaction(
 		return "", fmt.Errorf("%s: marshal tx: %w", label, marshalErr)
 	}
 	txHash, sendErr := rpcSendRawTransaction(cfg.RPCURL, rawBytes)
-	if sendErr == nil {
-		if receipt, receiptErr := rpcWaitTransactionReceipt(cfg.RPCURL, txHash, 30*time.Second); receiptErr == nil && receipt != nil {
-			logMinedTx("vk:"+contractName+"."+functionName, cfg.RPCURL, cfg.ChainID, fromAddr.Hex(), contractName, functionName, toAddr.Hex(), signedTx, receipt, details)
-		} else {
-			logSubmittedTx("vk:"+contractName+"."+functionName, cfg.RPCURL, cfg.ChainID, fromAddr.Hex(), contractName, functionName, toAddr.Hex(), signedTx, txHash, details)
-		}
-	}
 	if sendErr != nil {
-		return "", fmt.Errorf("%s: send tx: %w", label, sendErr)
+		return "", fmt.Errorf("%s: broadcast unconfirmed", label)
+	}
+	if !strings.EqualFold(txHash, signedTx.Hash().Hex()) {
+		return "", fmt.Errorf("%s: unexpected broadcast hash", label)
+	}
+	receipt, err := rpcWaitTransactionReceipt(cfg.RPCURL, txHash, 30*time.Second)
+	if err != nil || receipt == nil || !strings.EqualFold(receipt.TransactionHash, txHash) {
+		return "", fmt.Errorf("%s: receipt unconfirmed", label)
+	}
+	block, ok := new(big.Int).SetString(strings.TrimPrefix(receipt.BlockNumber, "0x"), 16)
+	if !ok || block.Sign() <= 0 {
+		return "", fmt.Errorf("%s: invalid receipt height", label)
+	}
+	record := *receipt
+	if functionName == "confirmExtension" {
+		record.TransactionHash = ""
+	}
+	logMinedTx("vk:"+contractName+"."+functionName, cfg.RPCURL, cfg.ChainID, logAddress, contractName, functionName, toAddr.Hex(), signedTx, &record, details)
+	if decimalFromHex(receipt.Status) != "1" {
+		return "", fmt.Errorf("%s: transaction did not succeed", label)
 	}
 	return txHash, nil
 }
@@ -252,15 +276,55 @@ func extendServiceEndOnChain(cfg ServerConfig, commitmentHash string, newService
 	return sendVKTransaction(
 		cfg, "renewal-extend-service-end", "FileRegistrationSC", "extendServiceEnd",
 		cfg.FileRegistrationContract, calldata,
-		map[string]any{"commitment_hash": commitmentHash, "service_end": newServiceEnd},
+		nil,
 	)
 }
 
-// confirmExtensionOnChain opens the VK's consent secret, committing the escrow
-// to the longer term and making the parked funds earnable.
+// The contract authenticates confirmation by the preimage. Its caller pays gas
+// only. A transaction from the registered storage wallet would publicly join
+// that wallet to the DO's payment commitment, even with no VK in the calldata.
+// Never create or fund this independent account from the VK wallet.
+func renewalConfirmationSender(cfg ServerConfig) (ServerConfig, error) {
+	path := os.Getenv("FILETRUST_VK_RENEWAL_CONFIRM_KEY_FILE")
+	if !filepath.IsAbs(path) {
+		return ServerConfig{}, fmt.Errorf("renewal: independent confirmation key file required")
+	}
+	key, err := loadSigningKeyFile(path, "")
+	if err != nil {
+		return ServerConfig{}, fmt.Errorf("renewal: independent confirmation key unavailable")
+	}
+	private, err := ParseVKPrivKey(key)
+	if err != nil || !common.IsHexAddress(cfg.VKAddress) {
+		return ServerConfig{}, fmt.Errorf("renewal: invalid confirmation context")
+	}
+	sender := VKAddressFromKey(private)
+	if strings.EqualFold(sender, cfg.VKAddress) {
+		return ServerConfig{}, fmt.Errorf("renewal: storage wallet cannot open a payment commitment")
+	}
+	// This account has no VK heartbeat journal. The shared per-account
+	// transaction lock still serializes its nonces across all workers.
+	fee := ServerConfig{RPCURL: cfg.RPCURL, ChainID: cfg.ChainID, FixedGasPriceWei: cfg.FixedGasPriceWei,
+		VKRegistryContract: cfg.VKRegistryContract, VKEscrowContract: cfg.VKEscrowContract,
+		VKAddress: sender, VKPrivKeyHex: key}
+	if registered, err := registryDecision(fee, "isRegisteredVaultKeeper(address)"); err != nil || registered {
+		return ServerConfig{}, fmt.Errorf("renewal: cannot verify independent confirmation sender")
+	}
+	raw, err := rpcCall(cfg.RPCURL, "eth_getBalance", []any{sender, "latest"})
+	balance, ok := new(big.Int).SetString(strings.TrimPrefix(raw, "0x"), 16)
+	if err != nil || !ok || balance.Sign() <= 0 {
+		return ServerConfig{}, fmt.Errorf("renewal: confirmation gas funds unavailable")
+	}
+	return fee, nil
+}
+
+// Only this zero-value call can use the independent confirmation account.
 func confirmExtensionOnChain(cfg ServerConfig, paymentCommitment, extNullifier, extSecret string) (string, error) {
 	if cfg.VKEscrowContract == "" {
 		return "", fmt.Errorf("renewal: VKEscrowContract not configured")
+	}
+	fee, err := renewalConfirmationSender(cfg)
+	if err != nil {
+		return "", err
 	}
 	calldata := make([]byte, 0, 4+96)
 	calldata = append(calldata, confirmExtensionSelector...)
@@ -269,9 +333,8 @@ func confirmExtensionOnChain(cfg ServerConfig, paymentCommitment, extNullifier, 
 	calldata = append(calldata, hexToBytes32(extSecret)...)
 
 	return sendVKTransaction(
-		cfg, "renewal-confirm-extension", "VKEscrow", "confirmExtension",
-		cfg.VKEscrowContract, calldata,
-		map[string]any{"payment_commitment": paymentCommitment},
+		fee, "renewal-confirm-extension", "VKEscrow", "confirmExtension",
+		cfg.VKEscrowContract, calldata, nil,
 	)
 }
 
@@ -286,37 +349,70 @@ type onChainExtension struct {
 	ConfirmWindowOpen   bool
 }
 
+// A second handler or a reconciliation sweep may have advanced the
+// agreement while the RPC was in flight. Serialize just the local commit,
+// never remote calls, so a stale response cannot replace a funded secret.
+var renewalWriteMu sync.Mutex
+
+func saveRenewalTransition(storage string, before, after PaymentCredentials) error {
+	renewalWriteMu.Lock()
+	defer renewalWriteMu.Unlock()
+	current, err := LoadPaymentCredentials(storage, before.CommitmentHash)
+	if err != nil {
+		return err
+	}
+	if current != before || before.CommitmentHash != after.CommitmentHash {
+		return fmt.Errorf("renewal state changed, retry")
+	}
+	// Advance the local receipt term before clearing the pending consent.
+	// On an interrupted write the next sweep can replay this idempotently.
+	if after.ServiceEnd > before.ServiceEnd && after.PieceRoot != "" {
+		meta, err := readMeta(storage, after.PieceRoot)
+		if err != nil {
+			return err
+		}
+		if meta.ServiceEnd < after.ServiceEnd {
+			meta.ServiceEnd = after.ServiceEnd
+			if err := writeMeta(storage, meta); err != nil {
+				return err
+			}
+		}
+	}
+	return SavePaymentCredentials(storage, after)
+}
+
+// Opening a secret consents only to the term for which the VK signed it.
+// A different term or price must not consume the stored consent after restart.
+func matchesRenewalTerms(creds PaymentCredentials, status onChainExtension) bool {
+	price, ok := new(big.Int).SetString(creds.ExtensionPriceWei, 10)
+	return ok && price.Sign() > 0 && status.PendingAmount != nil && price.Cmp(status.PendingAmount) == 0 &&
+		creds.ExtensionCommitment != "" && strings.EqualFold(status.ExtensionCommitment, creds.ExtensionCommitment) &&
+		status.ServiceEnd == creds.ServiceEnd && status.PendingServiceEnd == creds.PendingServiceEnd &&
+		status.ConfirmBy == creds.ExtensionConfirmBy
+}
+
 func readExtensionStatus(cfg ServerConfig, paymentCommitment string) (onChainExtension, error) {
 	var status onChainExtension
 	if cfg.VKEscrowContract == "" {
 		return status, fmt.Errorf("renewal: VKEscrowContract not configured")
 	}
 	calldata := append(append([]byte{}, extensionStatusSelector...), hexToBytes32(paymentCommitment)...)
-	result, err := rpcCall(cfg.RPCURL, "eth_call", []any{
-		map[string]any{"to": cfg.VKEscrowContract, "data": "0x" + hex.EncodeToString(calldata)},
-		"latest",
-	})
+	raw, err := ethCallWords(cfg.RPCURL, cfg.VKEscrowContract, calldata, 6, "extensionStatus")
 	if err != nil {
 		return status, err
 	}
-	raw := strings.TrimPrefix(strings.TrimSpace(result), "0x")
-	if len(raw) < 6*64 {
-		return status, fmt.Errorf("renewal: short extensionStatus result")
+	word := func(i int) *big.Int { return new(big.Int).SetBytes(raw[i*32 : (i+1)*32]) }
+	// A malformed reply must never be treated as an expired or empty escrow.
+	pending, deadline, current, open := word(1), word(2), word(4), word(5)
+	if len(raw) != 192 || !pending.IsInt64() || !deadline.IsInt64() || !current.IsInt64() || open.BitLen() > 1 {
+		return status, fmt.Errorf("renewal: invalid extensionStatus")
 	}
-	slot := func(i int) string { return raw[i*64 : (i+1)*64] }
-	toInt := func(i int) *big.Int {
-		n, _ := new(big.Int).SetString(slot(i), 16)
-		if n == nil {
-			return big.NewInt(0)
-		}
-		return n
-	}
-	status.PendingAmount = toInt(0)
-	status.PendingServiceEnd = toInt(1).Int64()
-	status.ConfirmBy = toInt(2).Int64()
-	status.ExtensionCommitment = "0x" + slot(3)
-	status.ServiceEnd = toInt(4).Int64()
-	status.ConfirmWindowOpen = toInt(5).Sign() != 0
+	status.PendingAmount = word(0)
+	status.PendingServiceEnd = pending.Int64()
+	status.ConfirmBy = deadline.Int64()
+	status.ExtensionCommitment = common.BytesToHash(raw[96:128]).Hex()
+	status.ServiceEnd = current.Int64()
+	status.ConfirmWindowOpen = open.Sign() != 0
 	return status, nil
 }
 
@@ -345,7 +441,7 @@ func extendSectorForRenewal(cfg ServerConfig, sectorID string, newServiceEnd int
 	if err := writeSector(cfg.Storage, sector); err != nil {
 		return fmt.Errorf("renewal: persist sector expiration: %w", err)
 	}
-	log.Printf("[renewal] sector %s kept alive until %d", truncate(sectorID, 18), newServiceEnd)
+	log.Print("[renewal] sector retained for extended service and terminal proof")
 	return nil
 }
 
@@ -370,7 +466,7 @@ func reconcileEscrowExtensions(cfg ServerConfig) {
 		return
 	}
 	if err != nil {
-		log.Printf("[renewal] list credentials failed: %v", err)
+		log.Print("[renewal] unable to list credentials")
 		return
 	}
 
@@ -397,81 +493,88 @@ func reconcileEscrowExtensions(cfg ServerConfig) {
 			continue
 		}
 
+		prior := creds
 		status, statusErr := readExtensionStatus(cfg, creds.PaymentCommitment)
 		if statusErr != nil {
-			log.Printf("[renewal] read extension status failed pc=%s: %v",
-				truncate(creds.PaymentCommitment, 18), statusErr)
+			log.Print("[renewal] extension status unavailable")
 			continue
 		}
 		if status.PendingServiceEnd == 0 {
 			// Nothing parked: either the DO has not funded it yet, or it is
 			// already confirmed. Clear a quote the chain has moved past.
-			if status.ServiceEnd >= creds.PendingServiceEnd {
+			if status.ServiceEnd == creds.PendingServiceEnd {
 				creds.ServiceEnd = status.ServiceEnd
+				if !renewalRegistrationActive(cfg, creds) {
+					log.Print("[renewal] waiting for matching registered liability")
+					continue
+				}
 				clearRenewalQuote(&creds)
-				if saveErr := SavePaymentCredentials(cfg.Storage, creds); saveErr != nil {
-					log.Printf("[renewal] clear confirmed quote failed: %v", saveErr)
+				if saveErr := saveRenewalTransition(cfg.Storage, prior, creds); saveErr != nil {
+					log.Print("[renewal] unable to persist recovered confirmation")
 				}
 			}
 			continue
 		}
-		if !strings.EqualFold(status.ExtensionCommitment, creds.ExtensionCommitment) {
-			log.Printf("[renewal] on-chain commitment does not match our quote pc=%s — ignoring",
-				truncate(creds.PaymentCommitment, 18))
+		if !matchesRenewalTerms(creds, status) {
+			log.Print("[renewal] pending funding differs from the accepted quote")
 			continue
 		}
 		if !status.ConfirmWindowOpen {
-			log.Printf("[renewal] confirm window closed pc=%s — DO may reclaim",
-				truncate(creds.PaymentCommitment, 18))
+			log.Print("[renewal] confirm window closed, DO may reclaim")
 			clearRenewalQuote(&creds)
-			_ = SavePaymentCredentials(cfg.Storage, creds)
+			if err := saveRenewalTransition(cfg.Storage, prior, creds); err != nil {
+				log.Print("[renewal] unable to clear expired consent")
+			}
 			continue
 		}
 
 		handled++
 		newServiceEnd := status.PendingServiceEnd
+		if _, err := renewalConfirmationSender(cfg); err != nil {
+			log.Print("[renewal] retaining original consent: ", err)
+			continue
+		}
 
 		pieceMeta, metaErr := readMeta(cfg.Storage, creds.PieceRoot)
 		if metaErr != nil {
-			log.Printf("[renewal] piece meta unavailable pc=%s: %v",
-				truncate(creds.PaymentCommitment, 18), metaErr)
+			log.Print("[renewal] piece metadata unavailable")
 			continue
 		}
 		if keepErr := extendSectorForRenewal(cfg, pieceMeta.SectorID, newServiceEnd); keepErr != nil {
-			log.Printf("[renewal] sector keep-alive failed pc=%s: %v",
-				truncate(creds.PaymentCommitment, 18), keepErr)
+			log.Print("[renewal] cannot extend sector retention")
 			continue
 		}
 
 		// Liability first.
 		if _, extendErr := extendServiceEndOnChain(cfg, creds.CommitmentHash, newServiceEnd); extendErr != nil {
-			if !strings.Contains(extendErr.Error(), "serviceEnd not later") {
-				log.Printf("[renewal] accept obligation failed pc=%s: %v",
-					truncate(creds.PaymentCommitment, 18), extendErr)
+			// A lost receipt or a previous sweep may already have committed
+			// this exact obligation. Check live ownership and liability
+			// instead of treating a revert message as proof.
+			expected := creds
+			expected.ServiceEnd = newServiceEnd
+			if !renewalRegistrationActive(cfg, expected) {
+				log.Print("[renewal] registered liability unconfirmed, retaining consent")
 				continue
 			}
 			// Already accepted on a previous sweep — fall through and confirm.
 		}
 
 		// Payment second.
-		txHash, confirmErr := confirmExtensionOnChain(
+		_, confirmErr := confirmExtensionOnChain(
 			cfg, creds.PaymentCommitment, creds.ExtNullifier, creds.ExtSecret,
 		)
 		if confirmErr != nil {
-			log.Printf("[renewal] confirm failed pc=%s: %v",
-				truncate(creds.PaymentCommitment, 18), confirmErr)
+			log.Print("[renewal] escrow confirmation unverified, retaining consent")
 			continue
 		}
 
 		creds.ServiceEnd = newServiceEnd
 		clearRenewalQuote(&creds)
-		if saveErr := SavePaymentCredentials(cfg.Storage, creds); saveErr != nil {
-			log.Printf("[renewal] persist confirmed renewal failed: %v", saveErr)
+		if saveErr := saveRenewalTransition(cfg.Storage, prior, creds); saveErr != nil {
+			log.Print("[renewal] unable to persist confirmed renewal")
+			continue
 		}
-		log.Printf("[renewal] confirmed pc=%s newServiceEnd=%d tx=%s",
-			truncate(creds.PaymentCommitment, 18), newServiceEnd, txHash)
-
-		reissueRenewedReceipt(cfg, creds)
+		log.Print("[renewal] confirmed, DO can re-fetch the receipt")
 	}
 }
 
@@ -483,25 +586,4 @@ func clearRenewalQuote(creds *PaymentCredentials) {
 	creds.ExtensionConfirmBy = 0
 	creds.ExtensionPriceWei = ""
 	creds.ExtensionQuotedAt = ""
-}
-
-// reissueRenewedReceipt writes a fresh signed receipt carrying the new term. The
-// DO's dispute evidence binds serviceEnd, so a stale receipt would understate
-// the obligation the VK now actually carries.
-func reissueRenewedReceipt(cfg ServerConfig, creds PaymentCredentials) {
-	if strings.TrimSpace(creds.PieceRoot) == "" {
-		return
-	}
-	meta, err := readMeta(cfg.Storage, creds.PieceRoot)
-	if err != nil {
-		log.Printf("[renewal] receipt reissue skipped, piece meta unavailable: %v", err)
-		return
-	}
-	meta.ServiceEnd = creds.ServiceEnd
-	if err := writeMeta(cfg.Storage, meta); err != nil {
-		log.Printf("[renewal] receipt reissue skipped, piece meta not persisted: %v", err)
-		return
-	}
-	log.Printf("[renewal] piece %s now serves until %d; DO should re-fetch its receipt",
-		truncate(creds.PieceRoot, 18), creds.ServiceEnd)
 }

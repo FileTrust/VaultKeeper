@@ -163,8 +163,44 @@ func computeAdmissionStateForRequest(storage string, cfg ServerConfig, requested
 	return state
 }
 
+// Anonymous info requests share one bounded, advisory registry observation.
+// Never wait behind a slow read. Neither quoting nor storing uses this cache.
+type infoEligibility struct {
+	mu                    sync.Mutex
+	chain                 int64
+	registry, keeper, rpc string
+	updated               time.Time
+	eligible              bool
+	err                   error
+}
+
+var publicInfoEligibility infoEligibility
+
+func (h *infoEligibility) read(cfg ServerConfig) (bool, error) {
+	if !h.mu.TryLock() {
+		return false, ErrRPCUnavailable
+	}
+	defer h.mu.Unlock()
+	if h.chain != cfg.ChainID || h.registry != cfg.VKRegistryContract || h.keeper != cfg.VKAddress || h.rpc != cfg.RPCURL ||
+		time.Since(h.updated) >= AdmissionRegistryFreeBytesSyncInterval {
+		h.chain, h.registry, h.keeper, h.rpc = cfg.ChainID, cfg.VKRegistryContract, cfg.VKAddress, cfg.RPCURL
+		h.eligible, h.err = vaultKeeperEligibleOnChain(cfg)
+		h.updated = time.Now()
+	}
+	return h.eligible, h.err
+}
+
 func enrichStorageInfoAdmission(info StorageInfo, storage string, cfg ServerConfig) StorageInfo {
 	state := computeAdmissionState(storage, cfg)
+	// Reflect the effective gate without publishing a temporary W6 decision
+	// as a persistent local capacity closure.
+	if !state.Closed && cfg.VKRegistryContract != "" {
+		if eligible, err := publicInfoEligibility.read(cfg); err != nil {
+			state = closeAdmissionState(state, AdmissionClosureChainUnavailable, "eligibility unavailable")
+		} else if !eligible {
+			state = closeAdmissionState(state, "registry_ineligible", "VK admission closed by registry")
+		}
+	}
 	info.AdmissionClosed = state.Closed
 	info.AdmissionFreeBytes = state.FreeBytes
 	info.AdmissionAllocatableBytes = state.AllocatableBytes
