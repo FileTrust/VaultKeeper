@@ -344,20 +344,23 @@ func runServer(ctx context.Context, listen string, cfg ServerConfig) {
 		fmt.Println(a.String() + "/p2p/" + h.ID().String())
 	}
 	advertised := advertisedMultiaddr(h, cfg)
-	registryReady := false
+	registryReady, admissionReady := false, false
 	if cfg.VKRegistryContract != "" {
 		fmt.Println("VaultKeeper registry:", cfg.VKRegistryContract)
 		registryReady = registerSelfInRegistry(cfg, h.ID().String(), advertised)
 		if registryReady {
-			// Startup must publish the freshly recomputed chain/reservation view even
-			// if another recovery goroutine attempted a sync moments earlier.
-			forceAdmissionRegistrySync(cfg)
+			// A restricted peer can advertise its existing endpoint, but
+			// capacity publication waits for fresh new-business eligibility.
+			admissionReady, _ = vaultKeeperEligibleOnChain(cfg)
+			if admissionReady {
+				forceAdmissionRegistrySync(cfg)
+			}
 		} else {
 			startVKBackground(func() { reconcileRegistryRegistration(ctx, h, cfg) })
 		}
 	}
 	if cfg.CapacityBytes > 0 && cfg.ChainProofCmd != "" {
-		if !registryReady {
+		if !admissionReady {
 			log.Printf("[capacity] startup declaration deferred until VaultKeeper registry eligibility is confirmed")
 		} else if declareCapacityOnChain(cfg.ChainProofCmd, cfg.CapacityBytes) {
 			if _, err := registerCurrentCapacityPartitionsOnChain(cfg); err != nil {
@@ -470,8 +473,11 @@ func reconcileRegistryRegistration(ctx context.Context, h host.Host, cfg ServerC
 		}
 
 		log.Printf("[vk_reg] registration reconciled after startup")
-		maybeSyncAdmissionStatus(cfg)
-		if cfg.CapacityBytes > 0 && cfg.ChainProofCmd != "" {
+		admissionReady, _ := vaultKeeperEligibleOnChain(cfg)
+		if admissionReady {
+			maybeSyncAdmissionStatus(cfg)
+		}
+		if admissionReady && cfg.CapacityBytes > 0 && cfg.ChainProofCmd != "" {
 			if declareCapacityOnChain(cfg.ChainProofCmd, cfg.CapacityBytes) {
 				if _, err := registerCurrentCapacityPartitionsOnChain(cfg); err != nil {
 					if errors.Is(err, ErrCapacityPublicationDeferred) {
@@ -1199,6 +1205,15 @@ func handleStoreProtocol(s network.Stream, cfg ServerConfig, admissionHandshake 
 	}
 	if cfg.CapacityBytes > 0 && req.PaymentCommitment == "" {
 		failStore("capacity-backed storage requires a durable quoted reservation", 1)
+		return
+	}
+	// Completed responses above remain recoverable. A new approval must
+	// precede any reservation, payload or admission-failure signature.
+	if permitted, err := allowStoreDuringRecovery(cfg, req, existingStoredMeta); err != nil {
+		writeJSON(s, StoreResp{OK: false, Err: "temporary blockchain RPC failure — cannot verify VK admission"})
+		return
+	} else if !permitted {
+		writeJSON(s, StoreResp{OK: false, Err: "VK admission closed by registry"})
 		return
 	}
 	if existingStoredMeta == nil && !admissionHandshake {
@@ -2643,6 +2658,16 @@ func handleQuote(s network.Stream, cfg ServerConfig) {
 		}
 		markRequesterFailure(requesterID, 1, time.Now().UTC())
 		writeJSON(s, QuoteResp{OK: false, Err: authErr.Error()})
+		return
+	}
+	// A persisted reservation is not a license to keep issuing quotes
+	// after suspension. Check after authentication, including on retries.
+	if eligible, err := vaultKeeperEligibleOnChain(cfg); err != nil {
+		writeJSON(s, QuoteResp{OK: false, Busy: true, RetryAfterSeconds: 5,
+			Err: "temporary blockchain RPC failure — cannot verify VK admission"})
+		return
+	} else if !eligible {
+		writeJSON(s, QuoteResp{OK: false, Err: "VK admission closed by registry"})
 		return
 	}
 	fileHash := quoteFileHash(req.FileID)

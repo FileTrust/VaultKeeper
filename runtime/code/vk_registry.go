@@ -16,7 +16,6 @@ import (
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
-	ethcrypto "github.com/ethereum/go-ethereum/crypto"
 )
 
 var vkRegMu sync.Mutex
@@ -31,34 +30,6 @@ func maxPieceSizeForRegistry(cfg ServerConfig) uint64 {
 		return 0
 	}
 	return uint64(cfg.MaxPieceSizeBytes)
-}
-
-func vaultKeeperEligibleOnChain(cfg ServerConfig) (bool, error) {
-	if cfg.VKRegistryContract == "" {
-		return false, fmt.Errorf("VaultKeeperRegistry not configured")
-	}
-	if cfg.RPCURL == "" {
-		return false, fmt.Errorf("RPC URL not configured")
-	}
-	selector := common.Bytes2Hex(
-		ethcrypto.Keccak256([]byte("isEligibleVaultKeeper(address)"))[:4],
-	)
-	addressWord := common.LeftPadBytes(common.HexToAddress(cfg.VKAddress).Bytes(), 32)
-	result, err := rpcCall(cfg.RPCURL, "eth_call", []any{
-		map[string]string{
-			"to":   common.HexToAddress(cfg.VKRegistryContract).Hex(),
-			"data": "0x" + selector + hex.EncodeToString(addressWord),
-		},
-		"latest",
-	})
-	if err != nil {
-		return false, err
-	}
-	value, ok := new(big.Int).SetString(strings.TrimPrefix(result, "0x"), 16)
-	if !ok {
-		return false, fmt.Errorf("invalid eligibility response: %q", result)
-	}
-	return value.Sign() != 0, nil
 }
 
 // registerSelfInRegistry sends registerVaultKeeper (or updateVaultKeeper if already
@@ -127,9 +98,18 @@ func registerSelfInRegistry(cfg ServerConfig, peerID, multiaddr string) bool {
 		log.Printf("[vk_reg] isRegisteredVaultKeeper call: %v", err)
 		return false
 	}
-	// ABI bool is a 32-byte word; last hex char is '1' for true, '0' for false.
-	trimmed := strings.TrimPrefix(callResult, "0x")
-	isRegistered := len(trimmed) == 64 && trimmed[63] == '1'
+	registeredWord, err := hex.DecodeString(strings.TrimPrefix(callResult, "0x"))
+	if err != nil || len(registeredWord) != 32 || !isZeroWord(registeredWord[:31]) || registeredWord[31] > 1 {
+		log.Print("[vk_reg] invalid registry membership response")
+		return false
+	}
+	isRegistered := registeredWord[31] == 1
+	if isRegistered && hasRegistryMethod(parsedABI, "vaultKeeperPeerId") {
+		if eligible, readErr := vaultKeeperEligibleOnChain(cfg); readErr != nil || !eligible {
+			actual, err := registeredPeerID(cfg, parsedABI)
+			return err == nil && actual != "" && actual == peerID
+		}
+	}
 
 	metaJSON, _ := json.Marshal(map[string]any{
 		"name":              fmt.Sprintf("VK %s", cfg.VKAddress),
@@ -618,9 +598,13 @@ func registryPeerIDMatches(
 	vkAddr common.Address,
 	expectedPeerID string,
 ) (bool, string, error) {
-	// peerId is no longer in contract storage — it lives in the VaultKeeperRegistered event.
-	// Confirm registration by checking isRegisteredVaultKeeper; the contract rejects empty
-	// peerIds so a successful tx guarantees the correct peerId was recorded on-chain.
+	// Verify the endpoint identity too when the deployed ABI supports it.
+	// Older registries exposed membership only.
+	if hasRegistryMethod(parsedABI, "vaultKeeperPeerId") {
+		cfg := ServerConfig{RPCURL: rpcURL, VKRegistryContract: registryAddr.Hex(), VKAddress: vkAddr.Hex()}
+		actual, err := registeredPeerID(cfg, parsedABI)
+		return err == nil && actual != "" && actual == expectedPeerID, actual, err
+	}
 	data, err := parsedABI.Pack("isRegisteredVaultKeeper", vkAddr)
 	if err != nil {
 		return false, "", fmt.Errorf("pack isRegisteredVaultKeeper: %w", err)
@@ -634,7 +618,7 @@ func registryPeerIDMatches(
 		return false, "", fmt.Errorf("isRegisteredVaultKeeper call: %w", err)
 	}
 	trimmed := strings.TrimPrefix(result, "0x")
-	if len(trimmed) == 64 && trimmed[63] == '1' {
+	if trimmed == strings.Repeat("0", 63)+"1" {
 		return true, expectedPeerID, nil
 	}
 	return false, "", nil

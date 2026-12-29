@@ -108,6 +108,10 @@ func registryHeartbeatTick(ctx context.Context, cfg ServerConfig) (bool, error) 
 			return false, fmt.Errorf("account transaction pending")
 		}
 		calldata := ethcrypto.Keccak256([]byte("heartbeat()"))[:4]
+		if dueForRegistryRecovery(cfg) {
+			calldata = append(ethcrypto.Keccak256([]byte("recoverVaultKeeper(address)"))[:4],
+				common.LeftPadBytes(common.HexToAddress(cfg.VKAddress).Bytes(), 32)...)
+		}
 		gas, e := rpcEstimateGas(cfg.RPCURL, cfg.VKAddress, cfg.VKRegistryContract, calldata, big.NewInt(0))
 		if e != nil {
 			return false, e
@@ -155,6 +159,9 @@ func runRegistryHeartbeat(ctx context.Context, cfg ServerConfig) {
 		return
 	}
 	due := nextHeartbeatSlot(time.Now(), cfg.ChainID, cfg.VKAddress, "registry-heartbeat", registryHeartbeatInterval)
+	if dueForRegistryRecovery(cfg) {
+		due = time.Now()
+	}
 	timer := time.NewTicker(time.Second)
 	defer timer.Stop()
 	retryAt := time.Time{}

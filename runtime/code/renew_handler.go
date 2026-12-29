@@ -85,20 +85,37 @@ func handleRenew(s network.Stream, cfg ServerConfig) {
 		return
 	}
 
-	// Price only the ADDED days, at the VK's current rate.
-	addedSeconds := req.NewServiceEnd - creds.ServiceEnd
-	addedDays := (addedSeconds + 86399) / 86400
-	price := storagePriceWeiForBytes(cfg.StorageFee, creds.PieceSize, addedDays, cfg.SuToWeiRate)
-	if price.Sign() <= 0 {
+	// Renewal is servicing, not admission. A cached quote is insufficient:
+	// the original live file must still be ours. Never disclose its registration
+	// identifier in the response or join it to the funding transaction.
+	if !renewalRegistrationActive(cfg, creds) {
+		writeJSON(s, RenewResp{OK: false, Err: "no verifiable renewable agreement"})
+		return
+	}
+	if _, err := renewalConfirmationSender(cfg); err != nil {
+		log.Print("[renewal] quote declined: ", err)
+		writeJSON(s, RenewResp{OK: false, Err: "private renewal confirmation unavailable"})
+		return
+	}
+	if creds.ExtensionCommitment != "" {
+		status, readErr := readExtensionStatus(cfg, creds.PaymentCommitment)
+		// An unfunded quote can still be parked while its consent is live.
+		// A second request must not replace the only copy of that secret.
+		if readErr != nil || status.PendingServiceEnd != 0 || status.ServiceEnd != creds.ServiceEnd ||
+			(creds.ExtensionConfirmBy > chainNow && creds.PendingServiceEnd != req.NewServiceEnd) {
+			writeJSON(s, RenewResp{OK: false, Err: "renewal awaiting reconciliation"})
+			return
+		}
+	}
+
+	// Retry the original signed price and confirmation deadline, even
+	// across a restart or rate change. A new term uses the ordinary rate.
+	price, reusable := renewalOffer(cfg, creds, req.NewServiceEnd, chainNow)
+	if price == nil || price.Sign() <= 0 {
 		writeJSON(s, RenewResp{OK: false, Err: "cannot issue enforceable renewal quote with zero price"})
 		return
 	}
-
-	// Reuse an outstanding quote so a DO retry cannot strand the first secret.
 	extNullifier, extSecret, extensionCommitment := creds.ExtNullifier, creds.ExtSecret, creds.ExtensionCommitment
-	reusable := extensionCommitment != "" &&
-		creds.PendingServiceEnd == req.NewServiceEnd &&
-		creds.ExtensionConfirmBy > chainNow
 	if !reusable {
 		extNullifier, extSecret, extensionCommitment, err = GenerateExtensionCommitment()
 		if err != nil {
@@ -139,6 +156,7 @@ func handleRenew(s network.Stream, cfg ServerConfig) {
 	// Persist the secret BEFORE answering. If we answered first and then failed
 	// to save, the DO could fund an extension we could never confirm — money
 	// parked against a promise we lost the proof for.
+	original := creds
 	creds.ExtNullifier = extNullifier
 	creds.ExtSecret = extSecret
 	creds.ExtensionCommitment = extensionCommitment
@@ -146,15 +164,13 @@ func handleRenew(s network.Stream, cfg ServerConfig) {
 	creds.ExtensionConfirmBy = confirmBy
 	creds.ExtensionPriceWei = price.String()
 	creds.ExtensionQuotedAt = nowRFC3339()
-	if saveErr := SavePaymentCredentials(cfg.Storage, creds); saveErr != nil {
-		log.Printf("[renewal] save extension credentials failed: %v", saveErr)
+	if saveErr := saveRenewalTransition(cfg.Storage, original, creds); saveErr != nil {
+		log.Print("[renewal] unable to persist extension consent")
 		writeJSON(s, RenewResp{OK: false, Err: "failed to save renewal credentials"})
 		return
 	}
 
-	log.Printf("[renewal] quoted pc=%s %d→%d addedDays=%d price=%s",
-		truncate(creds.PaymentCommitment, 18), creds.ServiceEnd, req.NewServiceEnd,
-		addedDays, price.String())
+	log.Print("[renewal] signed quote saved")
 
 	writeJSON(s, RenewResp{
 		OK:                  true,
@@ -175,4 +191,25 @@ func handleRenew(s network.Stream, cfg ServerConfig) {
 // VK's ordinary rate, over the added days only.
 func renewalPriceForDays(cfg ServerConfig, sizeBytes, addedDays int64) *big.Int {
 	return storagePriceWeiForBytes(cfg.StorageFee, sizeBytes, addedDays, cfg.SuToWeiRate)
+}
+
+func renewalRegistrationActive(cfg ServerConfig, creds PaymentCredentials) bool {
+	if creds.CommitmentHash == "" || creds.ServiceEnd <= 0 {
+		return false
+	}
+	record, err := rpcGetFileStorageRecord(cfg.RPCURL, cfg.FileRegistrationContract, creds.CommitmentHash)
+	if err != nil || !record.Exists || !strings.EqualFold(cfg.VKAddress, record.VKAddress) ||
+		record.ServiceEnd < uint64(creds.ServiceEnd) {
+		return false
+	}
+	active, err := rpcCommitmentHashIsActive(cfg, creds.CommitmentHash)
+	return err == nil && active
+}
+
+func renewalOffer(cfg ServerConfig, creds PaymentCredentials, newEnd, now int64) (*big.Int, bool) {
+	if creds.ExtensionCommitment != "" && creds.PendingServiceEnd == newEnd && creds.ExtensionConfirmBy > now {
+		price, _ := new(big.Int).SetString(creds.ExtensionPriceWei, 10)
+		return price, true
+	}
+	return renewalPriceForDays(cfg, creds.PieceSize, (newEnd-creds.ServiceEnd+86399)/86400), false
 }
